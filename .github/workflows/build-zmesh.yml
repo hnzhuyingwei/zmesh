@@ -1,0 +1,81 @@
+name: Build ZMesh Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: 'OpenWrt SDK version (e.g., 23.05.5, 24.10.0)'
+        required: true
+        default: '24.10.0'
+      target_arch:
+        description: 'Target architecture (e.g., x86/64, ramips/mt7621)'
+        required: true
+        default: 'x86/64'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout zmesh source
+        uses: actions/checkout@v4
+        with:
+          repository: hnzhuyingwei/zmesh
+          path: zmesh-src
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ccache ecj fastjar file g++ gawk \
+            gettext git java-propose-classpath libelf-dev libncurses5-dev \
+            libncursesw5-dev libssl-dev python3 python3-distutils python3-setuptools \
+            rsync subversion swig time xsltproc zlib1g-dev zstd
+
+      - name: Download and extract OpenWrt SDK
+        run: |
+          VERSION="${{ github.event.inputs.openwrt_version }}"
+          ARCH="${{ github.event.inputs.target_arch }}"
+          # 构造 SDK 下载 URL（以 x86/64 为例，其他架构需调整）
+          SDK_URL="https://downloads.openwrt.org/releases/${VERSION}/targets/${ARCH}/openwrt-sdk-${VERSION}-${ARCH}_gcc-*.Linux-x86_64.tar.zst"
+          # 实际下载时需根据版本解析具体文件名，此处用通配符简化
+          wget -q "$SDK_URL" -O sdk.tar.zst || \
+          wget -q "https://downloads.openwrt.org/releases/${VERSION}/targets/${ARCH}/" -O - | grep -oP 'openwrt-sdk-[^"]+\.tar\.zst' | head -1 | xargs -I{} wget -q "https://downloads.openwrt.org/releases/${VERSION}/targets/${ARCH}/{}" -O sdk.tar.zst
+          mkdir sdk && tar -I zstd -xf sdk.tar.zst -C sdk --strip-components=1
+
+      - name: Update feeds
+        working-directory: sdk
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Inject zmesh packages
+        run: |
+          cp -r zmesh-src/zmesh sdk/package/zmesh
+          cp -r zmesh-src/luci-app-zmesh sdk/package/luci-app-zmesh
+
+      - name: Configure build
+        working-directory: sdk
+        run: |
+          # 禁用默认全选，仅编译所需包
+          echo "CONFIG_PACKAGE_zmesh=y" >> .config
+          echo "CONFIG_PACKAGE_luci-app-zmesh=y" >> .config
+          # 确保 zmesh 全量模块编译（默认即全量，此处显式确认）
+          echo "CONFIG_ZMESH_BUILD_FULL=y" >> .config
+          make defconfig
+
+      - name: Compile packages
+        working-directory: sdk
+        run: |
+          make -j$(nproc) package/zmesh/compile V=s
+          make -j$(nproc) package/luci-app-zmesh/compile V=s
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          find sdk/bin/packages -name "*zmesh*" -type f \( -name "*.ipk" -o -name "*.apk" \) -exec cp {} artifacts/ \;
+          ls -la artifacts/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zmesh-packages-${{ github.event.inputs.openwrt_version }}-${{ github.event.inputs.target_arch }}
+          path: artifacts/
